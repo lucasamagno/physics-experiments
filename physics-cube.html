@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Physics Cube</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { overflow: hidden; background: #0a0a1a; }
+    canvas { display: block; cursor: grab; }
+    canvas.grabbing { cursor: grabbing; }
+    #ui {
+      position: fixed;
+      bottom: 28px;
+      width: 100%;
+      display: flex;
+      justify-content: center;
+      gap: 16px;
+      pointer-events: none;
+      transition: opacity 1s;
+    }
+    #ui span {
+      color: rgba(140, 170, 255, 0.45);
+      font: 12px/1 -apple-system, sans-serif;
+      letter-spacing: 0.06em;
+    }
+    #ui.fade { opacity: 0; }
+  </style>
+</head>
+<body>
+<div id="ui">
+  <span>DRAG to grab</span>
+  <span>·</span>
+  <span>RELEASE to throw</span>
+  <span>·</span>
+  <span>DOUBLE-CLICK to reset</span>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+<script>
+// ── Scene ──────────────────────────────────────────────────────────────────
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0a0a1a);
+scene.fog = new THREE.FogExp2(0x0a0a1a, 0.032);
+
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.1, 100);
+camera.position.set(0, 2, 11);
+camera.lookAt(0, 0, 0);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(devicePixelRatio);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+// ── Lights ─────────────────────────────────────────────────────────────────
+scene.add(new THREE.AmbientLight(0x223355, 1.1));
+
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.position.set(6, 14, 9);
+sun.castShadow = true;
+sun.shadow.mapSize.setScalar(2048);
+Object.assign(sun.shadow.camera, { left: -14, right: 14, top: 14, bottom: -14, far: 60 });
+scene.add(sun);
+
+const rim = new THREE.DirectionalLight(0x4466cc, 0.5);
+rim.position.set(-8, 3, -6);
+scene.add(rim);
+
+const cubeGlow = new THREE.PointLight(0x6688ff, 1.0, 10);
+scene.add(cubeGlow);
+
+// ── Floor ──────────────────────────────────────────────────────────────────
+const FLOOR = -4;
+
+const floorMesh = new THREE.Mesh(
+  new THREE.PlaneGeometry(40, 40),
+  new THREE.MeshStandardMaterial({ color: 0x0f0f22, roughness: 0.95, metalness: 0.05 })
+);
+floorMesh.rotation.x = -Math.PI / 2;
+floorMesh.position.y = FLOOR;
+floorMesh.receiveShadow = true;
+scene.add(floorMesh);
+
+const grid = new THREE.GridHelper(40, 40, 0x1a2255, 0x0e1030);
+grid.position.y = FLOOR + 0.001;
+scene.add(grid);
+
+// ── Cube ───────────────────────────────────────────────────────────────────
+const SIZE = 1.5;
+const cubeGeo = new THREE.BoxGeometry(SIZE, SIZE, SIZE);
+const FACE_COLORS = [0xff3333, 0xff8822, 0xffffff, 0xffee00, 0x33cc55, 0x3366ff];
+
+const cube = new THREE.Mesh(
+  cubeGeo,
+  FACE_COLORS.map(c => new THREE.MeshStandardMaterial({ color: c, roughness: 0.22, metalness: 0.35 }))
+);
+cube.castShadow = true;
+scene.add(cube);
+
+// Black edge lines so faces read clearly
+const edgeLines = new THREE.LineSegments(
+  new THREE.EdgesGeometry(cubeGeo),
+  new THREE.LineBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.55 })
+);
+cube.add(edgeLines);
+
+// ── Physics constants ──────────────────────────────────────────────────────
+const FLOOR_Y  = FLOOR + SIZE / 2;
+const WALL_X   = 8;
+const WALL_Z   = 8;
+const CEIL_Y   = 8;
+const GRAVITY  = -16;
+const BOUNCE   = 0.60;
+const FRICTION = 0.80;
+
+// ── Physics state ──────────────────────────────────────────────────────────
+const pos    = new THREE.Vector3(0, 3, 0);
+const vel    = new THREE.Vector3(3, 7, 1);
+const angVel = new THREE.Vector3(0.03, 0.05, 0.02);
+
+// ── Squish effect ──────────────────────────────────────────────────────────
+let squishT = 0; // 0 = no squish
+
+// ── Drag state ─────────────────────────────────────────────────────────────
+let dragging = false;
+const raycaster  = new THREE.Raycaster();
+const dragPlane  = new THREE.Plane();
+const prevDragPos = new THREE.Vector3();
+const throwVel   = new THREE.Vector3();
+let prevDragTime = 0;
+
+function ndcFromEvent(e) {
+  return new THREE.Vector2(
+    (e.clientX / innerWidth)  *  2 - 1,
+    (e.clientY / innerHeight) * -2 + 1
+  );
+}
+
+renderer.domElement.addEventListener('mousedown', e => {
+  raycaster.setFromCamera(ndcFromEvent(e), camera);
+  if (!raycaster.intersectObject(cube).length) return;
+
+  dragging = true;
+  renderer.domElement.classList.add('grabbing');
+  dragPlane.setFromNormalAndCoplanarPoint(
+    camera.getWorldDirection(new THREE.Vector3()),
+    cube.position
+  );
+  prevDragPos.copy(cube.position);
+  prevDragTime = performance.now();
+  vel.set(0, 0, 0);
+  throwVel.set(0, 0, 0);
+});
+
+window.addEventListener('mousemove', e => {
+  if (!dragging) return;
+  raycaster.setFromCamera(ndcFromEvent(e), camera);
+  const hit = new THREE.Vector3();
+  if (!raycaster.ray.intersectPlane(dragPlane, hit)) return;
+
+  const now = performance.now();
+  const dt  = (now - prevDragTime) / 1000;
+  if (dt > 0.004) {
+    throwVel.subVectors(hit, prevDragPos).divideScalar(dt);
+    prevDragPos.copy(hit);
+    prevDragTime = now;
+  }
+  pos.copy(hit);
+});
+
+window.addEventListener('mouseup', () => {
+  if (!dragging) return;
+  dragging = false;
+  renderer.domElement.classList.remove('grabbing');
+  vel.copy(throwVel).clampLength(0, 30);
+  // Angular velocity based on throw direction
+  angVel.set(-vel.z * 0.045, vel.x * 0.045, vel.y * 0.025);
+});
+
+renderer.domElement.addEventListener('dblclick', reset);
+
+function reset() {
+  pos.set(0, 3, 0);
+  vel.set(
+    (Math.random() - 0.5) * 8,
+    6 + Math.random() * 5,
+    (Math.random() - 0.5) * 6
+  );
+  angVel.set(
+    (Math.random() - 0.5) * 0.08,
+    (Math.random() - 0.5) * 0.08,
+    (Math.random() - 0.5) * 0.06
+  );
+}
+
+// ── Animate ────────────────────────────────────────────────────────────────
+let last = performance.now();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const now = performance.now();
+  const dt  = Math.min((now - last) / 1000, 0.05);
+  last = now;
+
+  if (!dragging) {
+    vel.y += GRAVITY * dt;
+    vel.multiplyScalar(0.999); // tiny air drag
+    pos.addScaledVector(vel, dt);
+
+    // Floor
+    if (pos.y < FLOOR_Y) {
+      pos.y = FLOOR_Y;
+      const impactSpeed = Math.abs(vel.y);
+      vel.y = impactSpeed * BOUNCE;
+      vel.x *= FRICTION;
+      vel.z *= FRICTION;
+      if (vel.y < 0.5) vel.y = 0;
+      angVel.multiplyScalar(0.65);
+      // Trigger squish proportional to impact speed
+      if (impactSpeed > 1) squishT = Math.min(impactSpeed / 18, 1);
+    }
+
+    // Walls X
+    if (pos.x >  WALL_X) { pos.x =  WALL_X; vel.x = -Math.abs(vel.x) * BOUNCE; }
+    if (pos.x < -WALL_X) { pos.x = -WALL_X; vel.x =  Math.abs(vel.x) * BOUNCE; }
+    // Walls Z
+    if (pos.z >  WALL_Z) { pos.z =  WALL_Z; vel.z = -Math.abs(vel.z) * BOUNCE; }
+    if (pos.z < -WALL_Z) { pos.z = -WALL_Z; vel.z =  Math.abs(vel.z) * BOUNCE; }
+    // Ceiling
+    if (pos.y >  CEIL_Y) { pos.y =  CEIL_Y; vel.y = -Math.abs(vel.y) * BOUNCE; }
+
+    cube.rotation.x += angVel.x;
+    cube.rotation.y += angVel.y;
+    cube.rotation.z += angVel.z;
+    angVel.multiplyScalar(0.9985);
+  }
+
+  // Squish: momentarily flatten on Y, puff on XZ
+  squishT = Math.max(0, squishT - dt * 6);
+  const squish = Math.sin(squishT * Math.PI);
+  cube.scale.set(1 + squish * 0.28, 1 - squish * 0.22, 1 + squish * 0.28);
+
+  cube.position.copy(pos);
+  cubeGlow.position.set(pos.x, pos.y + 1, pos.z + 1);
+
+  renderer.render(scene, camera);
+}
+
+animate();
+
+// Fade hint
+setTimeout(() => document.getElementById('ui').classList.add('fade'), 4000);
+
+window.addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

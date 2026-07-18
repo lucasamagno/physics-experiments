@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title></title>
+  <style>* { margin: 0; padding: 0; } body { background: #000; overflow: hidden; }</style>
+</head>
+<body>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+<script>
+'use strict';
+
+// ── 6D Linear Algebra ─────────────────────────────────────────────────────────
+
+function I6() {
+  const M = [];
+  for (let i = 0; i < 6; i++) { M.push(new Float64Array(6)); M[i][i] = 1; }
+  return M;
+}
+
+function mul6(A, B) {
+  const C = Array.from({length: 6}, () => new Float64Array(6));
+  for (let i = 0; i < 6; i++)
+    for (let k = 0; k < 6; k++) {
+      if (A[i][k] === 0) continue;
+      for (let j = 0; j < 6; j++) C[i][j] += A[i][k] * B[k][j];
+    }
+  return C;
+}
+
+function rot6(a, b, theta) {
+  const M = I6(), c = Math.cos(theta), s = Math.sin(theta);
+  M[a][a] = c; M[a][b] = -s; M[b][a] = s; M[b][b] = c;
+  return M;
+}
+
+function apply6into(M, v, out) {
+  for (let i = 0; i < 6; i++) {
+    out[i] = 0;
+    for (let j = 0; j < 6; j++) out[i] += M[i][j] * v[j];
+  }
+}
+
+// All 15 rotation planes in SO(6)
+const PLANES = [];
+for (let i = 0; i < 6; i++) for (let j = i + 1; j < 6; j++) PLANES.push([i, j]);
+
+// Irrational angular speeds (√primes / 10) — motion never repeats
+const SA = [.17320,.22360,.26458,.31623,.37417,.41231,.45826,.50000,.54772,.58310,.60828,.63246,.67082,.70711,.74162];
+const SB = SA.map((s, i) => s * .6180 + SA[(i + 7) % 15] * .3820);
+
+function buildRot(t, S) {
+  let R = I6();
+  for (let p = 0; p < 15; p++) R = mul6(R, rot6(...PLANES[p], t * S[p]));
+  return R;
+}
+
+// ── 6-Hypercube (hexeract): 64 vertices, 192 edges ───────────────────────────
+
+const HV = [];
+for (let m = 0; m < 64; m++)
+  HV.push(Float64Array.from({length: 6}, (_, k) => (m >> k & 1) * 2 - 1));
+
+const HE = [];
+for (let a = 0; a < 64; a++) for (let b = a + 1; b < 64; b++) {
+  let d = 0;
+  for (let k = 0; k < 6; k++) if (HV[a][k] !== HV[b][k]) d++;
+  if (d === 1) HE.push([a, b]);
+}
+// 192 edges confirmed
+
+// ── Three.js ──────────────────────────────────────────────────────────────────
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x010108);
+
+const cam = new THREE.PerspectiveCamera(58, innerWidth / innerHeight, .001, 200);
+cam.position.z = 5.5;
+
+const rend = new THREE.WebGLRenderer({ antialias: true });
+rend.setPixelRatio(devicePixelRatio);
+rend.setSize(innerWidth, innerHeight);
+document.body.appendChild(rend.domElement);
+
+// ── 5 nested hexeracts ────────────────────────────────────────────────────────
+
+const NLAYERS = 5;
+
+const layers = Array.from({length: NLAYERS}, (_, ci) => {
+  const pos = new Float32Array(HE.length * 6);  // 2 verts × 3 floats per edge
+  const col = new Float32Array(HE.length * 6);
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('color',    new THREE.BufferAttribute(col, 3));
+  const mat = new THREE.LineBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: .72 - ci * .10,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  scene.add(new THREE.LineSegments(geo, mat));
+  return {
+    pos, col, geo,
+    scale: Math.pow(.56, ci),
+    tOff:  ci * 1.6180339,        // golden-ratio offsets
+    S:     ci % 2 === 0 ? SA : SB,
+  };
+});
+
+// ── Particle trails (6D Thomas attractor) ─────────────────────────────────────
+
+const NP = 2000, TR = 6;
+
+const pHist = Array.from({length: NP}, () =>
+  Array.from({length: TR}, () =>
+    Float64Array.from({length: 6}, () => (Math.random() - .5) * .35)
+  )
+);
+
+const pPos = new Float32Array(NP * TR * 3);
+const pCol = new Float32Array(NP * TR * 3);
+const pGeo = new THREE.BufferGeometry();
+pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
+pGeo.setAttribute('color',    new THREE.BufferAttribute(pCol, 3));
+
+const pIdx = [];
+for (let p = 0; p < NP; p++)
+  for (let tr = 0; tr < TR - 1; tr++)
+    pIdx.push(p * TR + tr, p * TR + tr + 1);
+pGeo.setIndex(pIdx);
+
+scene.add(new THREE.LineSegments(pGeo, new THREE.LineBasicMaterial({
+  vertexColors: true, transparent: true, opacity: .50,
+  blending: THREE.AdditiveBlending, depthWrite: false,
+})));
+
+// 6D Thomas attractor: dx_i/dt = sin(x_{i+1 mod 6}) − B·x_i
+const B = 0.2080;
+const d1 = new Float64Array(6), d2 = new Float64Array(6), xm = new Float64Array(6), xn = new Float64Array(6);
+
+function thomas(x, out) {
+  for (let i = 0; i < 6; i++) out[i] = Math.sin(x[(i + 1) % 6]) - B * x[i];
+}
+
+// ── Colour ────────────────────────────────────────────────────────────────────
+
+function hslInto(h, s, l, arr, off) {
+  h = ((h % 1) + 1) % 1;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(h * 6 % 2 - 1));
+  const m = l - c / 2;
+  let r = 0, g = 0, bv = 0;
+  if      (h < 1/6) { r=c; g=x; }
+  else if (h < 2/6) { r=x; g=c; }
+  else if (h < 3/6) {      g=c; bv=x; }
+  else if (h < 4/6) {      g=x; bv=c; }
+  else if (h < 5/6) { r=x;      bv=c; }
+  else               { r=c;      bv=x; }
+  arr[off] = r+m; arr[off+1] = g+m; arr[off+2] = bv+m;
+}
+
+// ── Shared temp arrays ────────────────────────────────────────────────────────
+
+const rva = new Float64Array(6), rvb = new Float64Array(6);
+
+// ── Animation ─────────────────────────────────────────────────────────────────
+
+let last = performance.now();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const now = performance.now();
+  const dt  = Math.min((now - last) / 1000, .05);
+  last = now;
+  const t = now / 1000;
+
+  // Evolve particles (midpoint RK2)
+  for (let p = 0; p < NP; p++) {
+    const x = pHist[p][0];
+    thomas(x, d1);
+    for (let k = 0; k < 6; k++) xm[k] = x[k] + d1[k] * dt * .5;
+    thomas(xm, d2);
+    for (let k = 0; k < 6; k++) {
+      xn[k] = x[k] + d2[k] * dt;
+      if (!isFinite(xn[k]) || Math.abs(xn[k]) > 14) xn[k] = (Math.random() - .5) * .3;
+    }
+    // Shift trail ring: index 0 is always newest
+    for (let tr = TR - 1; tr > 0; tr--) pHist[p][tr] = pHist[p][tr - 1];
+    pHist[p][0] = new Float64Array(xn);
+  }
+
+  // Projection: rows 0-2 of a 6D rotation matrix (rotates independently)
+  const Rp = buildRot(t * .19, SB);
+
+  // Inline projection to avoid allocation
+  function projInto(v, arr, off) {
+    arr[off  ] = Rp[0][0]*v[0]+Rp[0][1]*v[1]+Rp[0][2]*v[2]+Rp[0][3]*v[3]+Rp[0][4]*v[4]+Rp[0][5]*v[5];
+    arr[off+1] = Rp[1][0]*v[0]+Rp[1][1]*v[1]+Rp[1][2]*v[2]+Rp[1][3]*v[3]+Rp[1][4]*v[4]+Rp[1][5]*v[5];
+    arr[off+2] = Rp[2][0]*v[0]+Rp[2][1]*v[1]+Rp[2][2]*v[2]+Rp[2][3]*v[3]+Rp[2][4]*v[4]+Rp[2][5]*v[5];
+  }
+
+  // Update each hexeract layer
+  for (let ci = 0; ci < NLAYERS; ci++) {
+    const { pos, col, geo, scale, tOff, S } = layers[ci];
+    const Ro = buildRot(t + tOff, S);     // object rotation
+
+    for (let e = 0; e < HE.length; e++) {
+      const [ai, bi] = HE[e];
+
+      apply6into(Ro, HV[ai], rva);
+      for (let k = 0; k < 6; k++) rva[k] *= scale;
+      projInto(rva, pos, e * 6);
+
+      apply6into(Ro, HV[bi], rvb);
+      for (let k = 0; k < 6; k++) rvb[k] *= scale;
+      projInto(rvb, pos, e * 6 + 3);
+
+      // Colour keyed to 4th (w) and 5th (v) coordinates in 6D
+      const w4a = rva[3] / scale, w5a = (rva[4] / scale + 1) * .5;
+      const w4b = rvb[3] / scale, w5b = (rvb[4] / scale + 1) * .5;
+      hslInto((w4a * .5 + .5) * .65 + t * .025, .88, .42 + w5a * .30, col, e * 6    );
+      hslInto((w4b * .5 + .5) * .65 + t * .025, .88, .42 + w5b * .30, col, e * 6 + 3);
+    }
+
+    geo.attributes.position.needsUpdate = true;
+    geo.attributes.color.needsUpdate    = true;
+  }
+
+  // Update particle trails
+  for (let p = 0; p < NP; p++) {
+    for (let tr = 0; tr < TR; tr++) {
+      const x6  = pHist[p][tr];
+      const idx  = (p * TR + tr) * 3;
+      projInto(x6, pPos, idx);
+
+      const mag  = Math.sqrt(x6[0]*x6[0]+x6[1]*x6[1]+x6[2]*x6[2]+x6[3]*x6[3]+x6[4]*x6[4]+x6[5]*x6[5]);
+      const hue  = (x6[3] / (mag + .01) + 1) * .5;   // 4th-coord → hue
+      const fade = (TR - tr) / TR;
+      hslInto(hue * .55 + .45 + t * .015, .92, .50 * fade + .05, pCol, idx);
+    }
+  }
+
+  pGeo.attributes.position.needsUpdate = true;
+  pGeo.attributes.color.needsUpdate    = true;
+
+  rend.render(scene, cam);
+}
+
+animate();
+
+window.addEventListener('resize', () => {
+  cam.aspect = innerWidth / innerHeight;
+  cam.updateProjectionMatrix();
+  rend.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
